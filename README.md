@@ -1,0 +1,195 @@
+# 🎁 群雄盒子自动签到
+
+通过 GitHub Actions 自动领取群雄盒子（`com.qfgame.boxapp`）的每日福利，支持单账号和多账号：
+
+- 每日福利「专属礼包」中的**免费礼包**（达人虎符 x20）
+- 每日福利「每日签到」
+- 满足条件时自动领取**累计 15 天奖励**（50 虎符）与**全勤签到奖励**（100 虎符）
+
+> 本项目仅做每日免费福利领取，**不会**执行「一元领取」、补签（消耗 200 通宝）或抽奖等付费/消费操作。
+
+## 🚀 功能
+
+- 北京时间每天约 **09:00** 执行签到，**13:00** 进行失败兜底。
+- 当天所有账号成功后写入日期缓存，第二次任务自动跳过。
+- 多账号逐个执行；某个账号或某项任务失败不会阻断其他账号/任务。
+- 任何账号失败时工作流返回失败，并保留当天第二次重试机会。
+- 请求网络异常和 5xx 自动重试（最多 3 次）；重复领取/重复签到会按已处理跳过。
+- 每月在独立的 `heartbeat` 分支生成保活提交，不污染 `main` 历史。
+- 内置单元测试，提交/PR 自动运行 CI。
+
+## 📋 使用方法
+
+### 1. Fork 并启用 Actions
+
+Fork 本仓库后进入 **Actions** 页面。如果 GitHub 显示工作流尚未启用，请点击 **I understand my workflows, go ahead and enable them**。
+
+工作流已经声明所需的最小权限：签到工作流仅使用 `contents: read`，保活工作流使用 `contents: write`。通常不需要手动把整个仓库的 Workflow permissions 改成读写权限；如果组织策略禁止保活分支写入，请联系组织管理员调整。
+
+### 2. 获取账号参数
+
+群雄盒子的登录凭据保存在 App 的本地配置 `FlutterSharedPreferences.xml` 中（字段 `flutter.loginUserDataKey`），包含 `userid`、`unicodebase64username`、`base64st`。推荐直接从 **MuMu 模拟器（已开启 Root）** 提取。
+
+#### 方法一：一键提取脚本（推荐）
+
+适合已经在本机 MuMu 模拟器里登录了群雄盒子的情况，无需手动抓包。
+
+前置条件：
+
+1. MuMu 模拟器中已安装并**登录群雄盒子**。
+2. MuMu 设置中已开启 **Root 权限** 和 **ADB 调试**。
+
+在仓库根目录执行：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\extract_account.ps1 -Copy
+```
+
+脚本会自动寻找 MuMu 的 `adb.exe`，连接模拟器（默认探测 `127.0.0.1:7555`、`16384` 等端口），切换到 root 读取群雄盒子的 SharedPreferences，并在终端输出一行可直接粘贴的配置，同时复制到剪贴板。输出形如：
+
+```text
+user=张三; srv_id=30010; uid=96812221; userName=...; st=...;
+```
+
+如果你的模拟器 ADB 端口比较特殊，可以手动指定：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\extract_account.ps1 -Address 127.0.0.1:7555 -Copy
+```
+
+也可以手动指定 `adb.exe` 路径：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\extract_account.ps1 -AdbPath "D:\Software1\MuMu\MuMuPlayer\nx_device\15.0\shell\adb.exe" -Copy
+```
+
+#### 方法二：ProxyPin 手动抓包
+
+模拟器中已安装 ProxyPin 时，也可以抓包获取参数：
+
+1. 打开 ProxyPin，安装 HTTPS 抓包证书；如 HTTP 无法解密，可将 ProxyPin CA 安装为 Android **系统证书**（需要 Root）。
+2. 开始抓包，打开群雄盒子，进入 **每日福利**：
+   - 在「专属礼包」页点击一次「免费领取」（若已领取可忽略）；
+   - 在「每日签到」页点击一次「签到」。
+3. 回到 ProxyPin，查找以下请求：
+   - 领取免费礼包：`api.qxhz.7fgame.com:8380/APPMobileQFInterface/?command=dailyhb&uid=...&userName=...&srv_id=30010&ST=...`
+   - 每日签到：`https://hd.7fgame.com/4018/H5Sign/GetUserSignData?srv_id=30010&st=...`
+4. 从请求 URL 中整理出 `uid`、`userName`（即 `unicodebase64username`）、`st`（即 `base64st`）。`srv_id` 默认为 `30010`。
+
+手动拼装成一行：
+
+```text
+user=张三; srv_id=30010; uid=96812221; userName=...; st=...;
+```
+
+> `st`、`ST`、`uid`、`userName` 都属于敏感账号凭据。**不要**提交到代码、Issue 或公开截图中，只应保存到自己仓库的 GitHub Actions Secret `QXBOX_ACCOUNT`。如果怀疑凭据已泄露，请在 App 内重新登录并更新 Secret。
+
+### 3. 配置 GitHub Secret
+
+进入 Fork 仓库的 **Settings → Secrets and variables → Actions → New repository secret**：
+
+- Name：`QXBOX_ACCOUNT`
+- Secret：粘贴上一步得到的账号配置
+
+单账号示例：
+
+```text
+user=张三; srv_id=30010; uid=96812221; userName=...; st=...;
+```
+
+多账号可以用换行分隔：
+
+```text
+user=账号一; srv_id=30010; uid=...; userName=...; st=...;
+user=账号二; srv_id=30010; uid=...; userName=...; st=...;
+```
+
+也可以使用 `&&` 分隔：
+
+```text
+user=账号一; srv_id=30010; uid=...; userName=...; st=...; && user=账号二; srv_id=30010; uid=...; userName=...; st=...;
+```
+
+字段说明（兼容常见别名）：
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `uid` | 是 | 用户 ID，对应 `userid` |
+| `userName` | 是 | 对应 `unicodebase64username`（保留原始 base64 值） |
+| `st` | 是 | 对应 `base64st`（ST / st 凭证） |
+| `srv_id` | 否 | 区服 ID，默认 `30010` |
+| `user` | 否 | 账号备注名，仅用于日志显示 |
+
+### 4. 手动测试
+
+进入 **Actions → 群雄盒子每日签到 → Run workflow**。第一次运行会真实请求领取/签到接口；当天全部账号成功后，再次运行将显示“今日已全部签到成功，跳过重复执行”。
+
+### 5. 本地运行（可选）
+
+需要 Python 3.10+：
+
+```powershell
+python -m pip install -r requirements.txt
+$env:QXBOX_ACCOUNT="user=张三; srv_id=30010; uid=...; userName=...; st=...;"
+python checkIn_Qunxiong.py
+```
+
+运行单元测试：
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+## 🔁 执行与重试逻辑
+
+1. 工作流按北京时间生成当天的缓存键。
+2. 如果缓存命中，签到相关步骤全部跳过。
+3. 如果没有命中，逐个处理 `QXBOX_ACCOUNT` 中的账号：
+   - 先领取「专属礼包」免费礼包（`command=dailyhb`）；
+   - 再查询当日签到状态，未签到时提交签到（`H5UserSign`）；
+   - 若本月累计签到已满 15 天且未领奖，领取累计奖励（`H5SignAward` type=1）；
+   - 若已满足当月全勤且未领奖，领取全勤奖励（`H5SignAward` type=2）。
+4. 已领取或已签到的项目会正常跳过，不算失败。
+5. 所有账号成功或已签到时，保存当天成功标记。
+6. 任一账号配置错误、凭证失效或接口异常时，工作流失败且不保存标记，13:00 会再次尝试。
+
+## ❓ 常见问题
+
+### 提示“未配置 QXBOX_ACCOUNT”
+
+确认 Fork 仓库的 Actions Secret 名称是 `QXBOX_ACCOUNT`，并且已在签到工作流中引用。
+
+### 提示“缺少必要参数：userName, st”
+
+检查每个账号是否都包含 `uid`、`userName`、`st`。空行会自动忽略；字段之间用英文分号 `;` 分隔。
+
+### 提示“验证失败”或“身份验证失败”
+
+通常表示 App 登录态已过期或 `st` 失效。请重新在模拟器中打开群雄盒子并确认仍处于登录状态，然后重新运行 `scripts/extract_account.ps1` 更新 `QXBOX_ACCOUNT`。
+
+### 已经签到过还能运行吗？
+
+可以。脚本会先查询当天签到状态，若已签到则跳过；专属礼包已领取时会返回“今日已领取，跳过”。当天再次手动触发时，如果成功缓存已存在，签名任务本身也会跳过。
+
+### 提示“系统繁忙，请稍后再试”
+
+接口临时异常会让工作流失败，但不会写入当日成功缓存，13:00 的第二次任务会再次尝试；也可以手动重新触发。
+
+### 定时任务没有准点运行
+
+GitHub Actions 的计划任务可能延迟数分钟到数十分钟，这是平台调度机制导致的正常现象。工作流还会加入最多 60 秒的随机延迟。
+
+### 为什么不支持补签、一元领取或自动抽奖？
+
+补签需要消耗 200 通宝，「一元领取」涉及支付，自动抽奖暂未纳入。本项目默认只做免费领取与签到，避免产生任何消费。
+
+### 保活分支为什么每月被强制更新
+
+`heartbeat` 是专门的孤儿分支，每月仅保留最新一条空提交，用于避免长期无活动的 Fork 被 GitHub 自动停用定时任务；它不会改动 `main`。
+
+## ⚠️ 注意事项
+
+- 本项目仅供学习交流，请勿用于非法用途。
+- 接口参数可能随官方 App 更新而变化；出现集中失效时请先检查凭据是否需要重新获取。
+- 频繁手动触发可能被服务限制，请谨慎操作。
+- 本项目采用 MIT License。
