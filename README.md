@@ -11,6 +11,7 @@
 ## 🚀 功能
 
 - 北京时间每天约 **09:07** 执行签到，**13:07** 进行失败兜底。
+- 支持自动续期：在 `QXBOX_ACCOUNT` 中配置 `account` 与 `password`（即 App 本地 `accountKey` / `passWordKey`）后，每次运行前会自动调用 `AppAutoLogin.ashx` 换取新的 ST，无需再手动重新登录提取；同时兼容只有 `st` 的旧配置。
 - 当天所有账号成功后写入日期缓存，第二次任务自动跳过。
 - 多账号逐个执行；某个账号或某项任务失败不会阻断其他账号/任务。
 - 任何账号失败时工作流返回失败，并保留当天第二次重试机会。
@@ -28,7 +29,7 @@ Fork 本仓库后进入 **Actions** 页面。如果 GitHub 显示工作流尚未
 
 ### 2. 获取账号参数
 
-群雄盒子的登录凭据保存在 App 的本地配置 `FlutterSharedPreferences.xml` 中（字段 `flutter.loginUserDataKey`），包含 `userid`、`unicodebase64username`、`base64st`。推荐直接从 **MuMu 模拟器（已开启 Root）** 提取。
+群雄盒子的登录凭据保存在 App 的本地配置 `FlutterSharedPreferences.xml` 中：`flutter.loginUserDataKey` 包含 `userid`、`unicodebase64username`、`base64st`，`flutter.accountKey` 与 `flutter.passWordKey` 用于自动登录续期。推荐直接从 **MuMu 模拟器（已开启 Root）** 提取。
 
 #### 方法一：一键提取脚本（推荐）
 
@@ -48,8 +49,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\extract_account.ps1 -Copy
 脚本会自动寻找 MuMu 的 `adb.exe`，连接模拟器（默认探测 `127.0.0.1:7555`、`16384` 等端口），切换到 root 读取群雄盒子的 SharedPreferences，并在终端输出一行可直接粘贴的配置，同时复制到剪贴板。输出形如：
 
 ```text
-user=张三; srv_id=30010; uid=96812221; userName=...; st=...;
+account=张三; password=32位hex; user=张三; srv_id=30010; uid=96812221; userName=...; st=...;
 ```
+
+其中 `password` 来自 App 的 `passWordKey`，不是登录页面输入的明文密码，但属于等价敏感凭据，同样只应放入 GitHub Actions Secret。
 
 如果你的模拟器 ADB 端口比较特殊，可以手动指定：
 
@@ -82,7 +85,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\extract_account.ps1 -AdbPath 
 user=张三; srv_id=30010; uid=96812221; userName=...; st=...;
 ```
 
-> `st`、`ST`、`uid`、`userName` 都属于敏感账号凭据。**不要**提交到代码、Issue 或公开截图中，只应保存到自己仓库的 GitHub Actions Secret `QXBOX_ACCOUNT`。如果怀疑凭据已泄露，请在 App 内重新登录并更新 Secret。
+> `st`、`ST`、`uid`、`userName`、`account`、`password` 都属于敏感账号凭据（其中 `password` 为凭据等价密钥）。**不要**提交到代码、Issue 或公开截图中，只应保存到自己仓库的 GitHub Actions Secret `QXBOX_ACCOUNT`。如果怀疑凭据已泄露，请在 App 内重新登录并更新 Secret。
 
 ### 3. 配置 GitHub Secret
 
@@ -91,7 +94,13 @@ user=张三; srv_id=30010; uid=96812221; userName=...; st=...;
 - Name：`QXBOX_ACCOUNT`
 - Secret：粘贴上一步得到的账号配置
 
-单账号示例：
+单账号示例（推荐，自动续期）：
+
+```text
+account=张三; password=32位hex; user=张三; srv_id=30010; uid=96812221; userName=...; st=...;
+```
+
+如果只想使用传统 ST 模式，至少需要提供 `uid`、`userName`、`st`（可选 `user`、`srv_id`）：
 
 ```text
 user=张三; srv_id=30010; uid=96812221; userName=...; st=...;
@@ -100,25 +109,29 @@ user=张三; srv_id=30010; uid=96812221; userName=...; st=...;
 多账号可以用换行分隔：
 
 ```text
-user=账号一; srv_id=30010; uid=...; userName=...; st=...;
-user=账号二; srv_id=30010; uid=...; userName=...; st=...;
+account=账号一; password=32位hex; user=账号一; srv_id=30010; uid=...; userName=...; st=...;
+account=账号二; password=32位hex; user=账号二; srv_id=30010; uid=...; userName=...; st=...;
 ```
 
 也可以使用 `&&` 分隔：
 
 ```text
-user=账号一; srv_id=30010; uid=...; userName=...; st=...; && user=账号二; srv_id=30010; uid=...; userName=...; st=...;
+account=账号一; password=32位hex; user=账号一; srv_id=30010; uid=...; userName=...; st=...; && account=账号二; password=32位hex; user=账号二; srv_id=30010; uid=...; userName=...; st=...;
 ```
 
 字段说明（兼容常见别名）：
 
 | 字段 | 必填 | 说明 |
 | --- | --- | --- |
-| `uid` | 是 | 用户 ID，对应 `userid` |
-| `userName` | 是 | 对应 `unicodebase64username`（保留原始 base64 值） |
-| `st` | 是 | 对应 `base64st`（ST / st 凭证） |
+| `account` | 自动续期时必填 | 对应 `accountKey`，账号名（支持 `accountKey` 别名） |
+| `password` | 自动续期时必填 | 对应 `passWordKey`，32 位 hex（支持 `passwordKey` 别名） |
+| `uid` | 传统模式必填 | 用户 ID，对应 `userid`；自动续期时会用接口返回的新值更新 |
+| `userName` | 传统模式必填 | 对应 `unicodebase64username`（保留原始 base64 值）；自动续期时会更新 |
+| `st` | 传统模式必填 | 对应 `base64st`（ST / st 凭证）；自动续期时会更新 |
 | `srv_id` | 否 | 区服 ID，默认 `30010` |
 | `user` | 否 | 账号备注名，仅用于日志显示 |
+
+只要同时提供 `account` 与 `password`，脚本每次运行都会先自动换取新 ST，不再依赖配置里的旧 `st` 是否过期；如果只提供其中一项，会提示配置错误。
 
 ### 4. 手动测试
 
@@ -130,9 +143,11 @@ user=账号一; srv_id=30010; uid=...; userName=...; st=...; && user=账号二; 
 
 ```powershell
 python -m pip install -r requirements.txt
-$env:QXBOX_ACCOUNT="user=张三; srv_id=30010; uid=...; userName=...; st=...;"
+$env:QXBOX_ACCOUNT="account=张三; password=32位hex; user=张三; srv_id=30010;"
 python checkIn_Qunxiong.py
 ```
+
+也支持传统格式：`user=张三; srv_id=30010; uid=...; userName=...; st=...;`。
 
 运行单元测试：
 
@@ -145,6 +160,7 @@ python -m unittest discover -s tests -v
 1. 工作流按北京时间生成当天的缓存键。
 2. 如果缓存命中，签到相关步骤全部跳过。
 3. 如果没有命中，逐个处理 `QXBOX_ACCOUNT` 中的账号：
+   - 若配置了 `account` + `password`，先调用 `https://passport.7fgame.com/Handler/AppAutoLogin.ashx`（`LoginMode=1`）换取新的 `uid`、`userName`、`st`；
    - 先领取「专属礼包」免费礼包（`command=dailyhb`）；
    - 再查询当日签到状态，未签到时提交签到（`H5UserSign`）；
    - 若本月累计签到已满 15 天且未领奖，领取累计奖励（`H5SignAward` type=1）；
@@ -152,6 +168,13 @@ python -m unittest discover -s tests -v
 4. 已领取或已签到的项目会正常跳过，不算失败。
 5. 所有账号成功或已签到时，保存当天成功标记。
 6. 任一账号配置错误、凭证失效或接口异常时，工作流失败且不保存标记，13:07 会再次尝试。
+
+### 自动续期说明
+
+- `account` / `password` 对应 App 的 `accountKey` / `passWordKey`；脚本每次运行时直接通过 HTTPS 调用 `AppAutoLogin.ashx`，无需验证码，也不依赖模拟器在线。
+- 接口返回的新 ST 有效期为 `lefttime=500000` 秒（约 5 天 18 小时 53 分）；由于每天都在运行，每次都会拿到新 ST，因此不会遇到 ST 过期问题。
+- 每次自动登录都会替换该账号之前的会话：旧 ST 对专属礼包接口会失效。**请不要让 GitHub Actions 和模拟器中的 App 同时使用同一个账号签到**，否则两边会互相顶掉登录态；推荐配置自动续期后只用 Actions 签到。
+- 账号密码修改后，App 内的 `passWordKey` 会变化，需要重新提取并更新 Secret。
 
 ## ❓ 常见问题
 
@@ -161,11 +184,12 @@ python -m unittest discover -s tests -v
 
 ### 提示“缺少必要参数：userName, st”
 
-检查每个账号是否都包含 `uid`、`userName`、`st`。空行会自动忽略；字段之间用英文分号 `;` 分隔。
+检查每个账号是否都包含 `uid`、`userName`、`st`，或者同时提供 `account` 与 `password` 启用自动登录。空行会自动忽略；字段之间用英文分号 `;` 分隔。
 
 ### 提示“验证失败”或“身份验证失败”
 
-通常表示 App 登录态已过期或 `st` 失效。请重新在模拟器中打开群雄盒子并确认仍处于登录状态，然后重新运行 `scripts/extract_account.ps1` 更新 `QXBOX_ACCOUNT`。
+- 已配置 `account` + `password`：脚本会自动换取新 ST，若仍失败通常是 `password` 已过期（例如修改过账号密码），请重新在模拟器登录后执行 `scripts/extract_account.ps1` 更新 Secret。
+- 未配置自动登录：表示 `st` 已过期，请重新在模拟器中打开群雄盒子并确认仍处于登录状态，然后重新运行 `scripts/extract_account.ps1` 更新 `QXBOX_ACCOUNT`。
 
 ### 已经签到过还能运行吗？
 

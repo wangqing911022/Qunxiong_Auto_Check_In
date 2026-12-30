@@ -20,10 +20,12 @@ import requests
 
 
 API_URL = "http://api.qxhz.7fgame.com:8380/APPMobileQFInterface/"
+AUTO_LOGIN_URL = "https://passport.7fgame.com/Handler/AppAutoLogin.ashx"
 H5_SIGN_BASE_URL = "https://hd.7fgame.com/4018/H5Sign/"
 DEFAULT_SRV_ID = "30010"
 
 REQUIRED_FIELDS = ("uid", "user_name", "st")
+LOGIN_FIELDS = ("account", "password")
 
 REQUEST_HEADERS = {
     "user-agent": "Dart/2.18 (dart:io)",
@@ -42,6 +44,13 @@ FIELD_ALIASES = {
     "srv_id": "srv_id",
     "srvid": "srv_id",
     "user": "user",
+    "account": "account",
+    "accountkey": "account",
+    "loginaccount": "account",
+    "password": "password",
+    "passwordkey": "password",
+    "passkey": "password",
+    "pwd": "password",
 }
 
 H5_SIGN_ERRORS = {
@@ -98,15 +107,25 @@ def parse_account(entry: str, index: int) -> dict[str, str]:
         if canonical:
             account[canonical] = value.strip()
 
-    missing = [name for name in REQUIRED_FIELDS if not account.get(name)]
-    if missing:
-        display = {
-            "uid": "uid",
-            "user_name": "userName",
-            "st": "st",
-        }
-        names = ", ".join(display[name] for name in missing)
-        raise ConfigError(f"第 {index} 个账号缺少必要参数：{names}")
+    has_login = bool(account.get("account") or account.get("password"))
+    if has_login:
+        if not account.get("account") or not account.get("password"):
+            raise ConfigError(
+                f"第 {index} 个账号需要同时提供 account 与 password（自动登录凭据）"
+            )
+    else:
+        missing = [name for name in REQUIRED_FIELDS if not account.get(name)]
+        if missing:
+            display = {
+                "uid": "uid",
+                "user_name": "userName",
+                "st": "st",
+            }
+            names = ", ".join(display[name] for name in missing)
+            raise ConfigError(
+                f"第 {index} 个账号缺少必要参数：{names}；"
+                "或提供 account 与 password 以启用自动登录"
+            )
 
     account.setdefault("srv_id", DEFAULT_SRV_ID)
     if not account["srv_id"]:
@@ -205,6 +224,38 @@ class QXBox:
         if code is not None:
             return f"{fallback}（Code={code}）"
         return fallback
+
+    def refresh_login(self) -> None:
+        """Use the saved account credentials to obtain a fresh ST without captcha."""
+
+        if not self.account.get("account") or not self.account.get("password"):
+            raise ConfigError("缺少 account 或 password，无法自动登录")
+
+        params = {
+            "UserName": self.account["account"],
+            "PassWord": self.account["password"],
+            "LoginMode": "1",
+            "platformType": "3",
+        }
+        payload = self._request_json(AUTO_LOGIN_URL, params, "自动登录")
+        if payload.get("code") != 0:
+            code = payload.get("code")
+            message = payload.get("message") or payload.get("msg") or "接口返回错误"
+            raise QXBoxAPIError(f"登录接口失败：{message}（code={code}）")
+
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise QXBoxAPIError("登录接口返回格式异常")
+
+        uid = data.get("userid")
+        user_name = data.get("unicodebase64username")
+        st = data.get("base64st")
+        if uid in (None, "") or not user_name or not st:
+            raise QXBoxAPIError("登录接口返回缺少必要字段")
+
+        self.account["uid"] = str(uid)
+        self.account["user_name"] = str(user_name)
+        self.account["st"] = str(st)
 
     def claim_daily_gift(self) -> str:
         """Claim the free gift in the 专属礼包 tab."""
@@ -317,6 +368,15 @@ class QXBox:
 
         lines: list[str] = []
         errors: list[str] = []
+
+        if self.account.get("account") and self.account.get("password"):
+            try:
+                self.refresh_login()
+                lines.append("🔄 自动登录：已获取最新登录态")
+            except (ConfigError, QXBoxAPIError, KeyError, TypeError, ValueError) as exc:
+                message = f"自动登录：{exc}"
+                lines.append(f"❌ {message}")
+                return "\n".join(lines), [message]
 
         for label, task in (
             ("专属礼包", self.claim_daily_gift),
