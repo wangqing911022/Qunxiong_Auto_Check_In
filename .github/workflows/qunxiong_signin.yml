@@ -66,6 +66,7 @@ jobs:
         if: steps.cache-success.outputs.cache-hit != 'true'
         env:
           QXBOX_ACCOUNT: ${{ secrets.QXBOX_ACCOUNT }}
+          QXBOX_PAT: ${{ secrets.QXBOX_PAT }}
         run: python checkIn_Qunxiong.py
 
       - name: 生成今日成功标记
