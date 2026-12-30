@@ -11,7 +11,7 @@
 ## 🚀 功能
 
 - 北京时间每天约 **09:07** 执行签到，**13:07** 进行失败兜底。
-- 支持自动续期：在 `QXBOX_ACCOUNT` 中配置 `account` 与 `password`（即 App 本地 `accountKey` / `passWordKey`）后，每次运行前会自动调用 `AppAutoLogin.ashx` 换取新的 ST，无需再手动重新登录提取；同时兼容只有 `st` 的旧配置。
+- 支持自动续期：在 `QXBOX_ACCOUNT` 中配置 `account` 与 `password`（即 App 本地 `accountKey` / `passWordKey`）后，优先使用现有 ST 签到；只有 ST 失效时才调用 `AppAutoLogin.ashx` 自动登录并重试失败任务，登录成功后把新 ST 写回 Secret，正常运行时不会频繁轮换会话；同时兼容只有 `st` 的旧配置。
 - 当天所有账号成功后写入日期缓存，第二次任务自动跳过。
 - 多账号逐个执行；某个账号或某项任务失败不会阻断其他账号/任务。
 - 任何账号失败时工作流返回失败，并保留当天第二次重试机会。
@@ -94,6 +94,13 @@ user=张三; srv_id=30010; uid=96812221; userName=...; st=...;
 - Name：`QXBOX_ACCOUNT`
 - Secret：粘贴上一步得到的账号配置
 
+再添加一个用于写回新 ST 的 Secret：
+
+- Name：`QXBOX_PAT`
+- Secret：一个有权限更新本仓库 Actions Secrets 的 GitHub PAT
+  - 推荐创建 **Fine-grained personal access token**：仅授权本仓库，仓库权限中开启 **Secrets: Read and write**（如果页面没有该权限项，可改用 classic PAT 并勾选 `repo`）。
+  - 该 PAT 仅用于脚本把刷新后的 `QXBOX_ACCOUNT` 写回 Secret，必须只保存在 Actions Secret 中，不要写入代码、日志或聊天。
+
 单账号示例（推荐，自动续期）：
 
 ```text
@@ -131,7 +138,7 @@ account=账号一; password=32位hex; user=账号一; srv_id=30010; uid=...; use
 | `srv_id` | 否 | 区服 ID，默认 `30010` |
 | `user` | 否 | 账号备注名，仅用于日志显示 |
 
-只要同时提供 `account` 与 `password`，脚本每次运行都会先自动换取新 ST，不再依赖配置里的旧 `st` 是否过期；如果只提供其中一项，会提示配置错误。
+只要同时提供 `account` 与 `password`，脚本会优先使用配置里的 `st` 直接签到；只有接口返回认证失败（专属礼包 `code=1100` 或提示“验证失败”、签到接口 `Code=-9`）时，才会自动登录一次并只重试失败的任务。自动登录成功后会把新的 `uid`、`userName`、`st` 写回 `QXBOX_ACCOUNT`（需要配置 `QXBOX_PAT`）；如果配置里缺少可用 `st`，则会先自动登录。只提供 `account` 或 `password` 其中一项会提示配置错误。
 
 ### 4. 手动测试
 
@@ -160,20 +167,22 @@ python -m unittest discover -s tests -v
 1. 工作流按北京时间生成当天的缓存键。
 2. 如果缓存命中，签到相关步骤全部跳过。
 3. 如果没有命中，逐个处理 `QXBOX_ACCOUNT` 中的账号：
-   - 若配置了 `account` + `password`，先调用 `https://passport.7fgame.com/Handler/AppAutoLogin.ashx`（`LoginMode=1`）换取新的 `uid`、`userName`、`st`；
+   - 若配置了 `account` + `password` 但缺少可用的 `uid` / `userName` / `st`，先调用 `https://passport.7fgame.com/Handler/AppAutoLogin.ashx`（`LoginMode=1`）换取登录态；否则直接使用现有 `st` 执行任务；
    - 先领取「专属礼包」免费礼包（`command=dailyhb`）；
    - 再查询当日签到状态，未签到时提交签到（`H5UserSign`）；
    - 若本月累计签到已满 15 天且未领奖，领取累计奖励（`H5SignAward` type=1）；
-   - 若已满足当月全勤且未领奖，领取全勤奖励（`H5SignAward` type=2）。
+   - 若已满足当月全勤且未领奖，领取全勤奖励（`H5SignAward` type=2）；
+   - 任一任务收到明确的认证失败（专属礼包 `code=1100` / “验证失败”，H5 `Code=-9`）且配置了 `account` + `password` 时，自动登录一次并只重试失败的任务；随后把新的 `uid`、`userName`、`st` 写回 `QXBOX_ACCOUNT`。
 4. 已领取或已签到的项目会正常跳过，不算失败。
 5. 所有账号成功或已签到时，保存当天成功标记。
 6. 任一账号配置错误、凭证失效或接口异常时，工作流失败且不保存标记，13:07 会再次尝试。
 
 ### 自动续期说明
 
-- `account` / `password` 对应 App 的 `accountKey` / `passWordKey`；脚本每次运行时直接通过 HTTPS 调用 `AppAutoLogin.ashx`，无需验证码，也不依赖模拟器在线。
-- 接口返回的新 ST 有效期为 `lefttime=500000` 秒（约 5 天 18 小时 53 分）；由于每天都在运行，每次都会拿到新 ST，因此不会遇到 ST 过期问题。
-- 每次自动登录都会替换该账号之前的会话：旧 ST 对专属礼包接口会失效。**请不要让 GitHub Actions 和模拟器中的 App 同时使用同一个账号签到**，否则两边会互相顶掉登录态；推荐配置自动续期后只用 Actions 签到。
+- `account` / `password` 对应 App 的 `accountKey` / `passWordKey`；只有 ST 失效时才通过 HTTPS 调用 `AppAutoLogin.ashx`，无需验证码，也不依赖模拟器在线。
+- 接口返回的新 ST 有效期为 `lefttime=500000` 秒（约 5 天 18 小时 53 分）。ST 有效期内直接复用，不会调用登录接口；过期或收到认证失败时才自动登录并重试。
+- 登录成功后，脚本会通过 `QXBOX_PAT` 把新的 `uid`、`userName`、`st` 写回 `QXBOX_ACCOUNT`，下次运行可继续复用新 ST。若未配置 `QXBOX_PAT` 或写回失败，工作流仍会正常签到，但会在日志中给出警告，下次运行会重新自动登录。
+- 每次自动登录都会替换该账号之前的会话，旧 ST 对专属礼包接口会失效。因此 ST 有效期内运行不会挤掉其他设备；自动登录触发时会挤掉其他设备一次，如果其他设备重新登录，Actions 保存的 ST 也可能失效并在下次运行时再次自动登录。同一账号无法长期保持多端同时在线。
 - 账号密码修改后，App 内的 `passWordKey` 会变化，需要重新提取并更新 Secret。
 
 ## ❓ 常见问题
@@ -188,8 +197,12 @@ python -m unittest discover -s tests -v
 
 ### 提示“验证失败”或“身份验证失败”
 
-- 已配置 `account` + `password`：脚本会自动换取新 ST，若仍失败通常是 `password` 已过期（例如修改过账号密码），请重新在模拟器登录后执行 `scripts/extract_account.ps1` 更新 Secret。
+- 已配置 `account` + `password`：脚本会先用现有 ST，失败后自动登录一次并重试失败任务；若仍失败，通常是 `password` 已过期（例如修改过账号密码），请重新在模拟器登录后执行 `scripts/extract_account.ps1` 更新 Secret。
 - 未配置自动登录：表示 `st` 已过期，请重新在模拟器中打开群雄盒子并确认仍处于登录状态，然后重新运行 `scripts/extract_account.ps1` 更新 `QXBOX_ACCOUNT`。
+
+### 日志提示“未配置 QXBOX_PAT”或“写回 Secret 失败”
+
+说明本次自动登录已经拿到新 ST，但没能保存回 GitHub Secret。检查 Actions Secret 中是否存在 `QXBOX_PAT`，以及该 PAT 是否仍有效、是否具有更新本仓库 Secrets 的权限。未写回不会导致本次签到失败，但下次运行可能需要再次自动登录。
 
 ### 已经签到过还能运行吗？
 

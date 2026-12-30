@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import base64
 import os
 import random
 import re
@@ -22,6 +23,8 @@ import requests
 API_URL = "http://api.qxhz.7fgame.com:8380/APPMobileQFInterface/"
 AUTO_LOGIN_URL = "https://passport.7fgame.com/Handler/AppAutoLogin.ashx"
 H5_SIGN_BASE_URL = "https://hd.7fgame.com/4018/H5Sign/"
+GITHUB_API_URL = "https://api.github.com"
+GITHUB_SECRET_NAME = "QXBOX_ACCOUNT"
 DEFAULT_SRV_ID = "30010"
 
 REQUIRED_FIELDS = ("uid", "user_name", "st")
@@ -68,6 +71,14 @@ class ConfigError(ValueError):
 
 class QXBoxAPIError(RuntimeError):
     """Raised when a QXBox API call cannot complete the requested action."""
+
+
+class QXBoxAuthError(QXBoxAPIError):
+    """Raised when the QXBox API rejects the current ST as invalid."""
+
+
+class SecretUpdateError(RuntimeError):
+    """Raised when refreshed credentials cannot be written back to GitHub."""
 
 
 def send(title: str, message: str) -> None:
@@ -135,6 +146,26 @@ def parse_account(entry: str, index: int) -> dict[str, str]:
     return account
 
 
+def format_account_entry(account: dict[str, str]) -> str:
+    """Serialize one account back to the QXBOX_ACCOUNT entry format."""
+
+    fields: list[str] = []
+    if account.get("account"):
+        fields.append(f"account={account['account']}")
+    if account.get("password"):
+        fields.append(f"password={account['password']}")
+    if account.get("user"):
+        fields.append(f"user={account['user']}")
+    fields.append(f"srv_id={account.get('srv_id') or DEFAULT_SRV_ID}")
+    if account.get("uid"):
+        fields.append(f"uid={account['uid']}")
+    if account.get("user_name"):
+        fields.append(f"userName={account['user_name']}")
+    if account.get("st"):
+        fields.append(f"st={account['st']}")
+    return "; ".join(fields) + ";"
+
+
 class QXBox:
     """Small client for QXBox daily welfare endpoints."""
 
@@ -150,6 +181,12 @@ class QXBox:
             session.headers.update(REQUEST_HEADERS)
         self.session = session
         self.timeout = timeout
+        self.session_refreshed = False
+
+    def has_session(self) -> bool:
+        """Return whether the account has a complete ST session to try."""
+
+        return all(self.account.get(field) for field in REQUIRED_FIELDS)
 
     @property
     def uid(self) -> str:
@@ -256,6 +293,7 @@ class QXBox:
         self.account["uid"] = str(uid)
         self.account["user_name"] = str(user_name)
         self.account["st"] = str(st)
+        self.session_refreshed = True
 
     def claim_daily_gift(self) -> str:
         """Claim the free gift in the 专属礼包 tab."""
@@ -272,7 +310,9 @@ class QXBox:
             code = payload.get("code")
             message = payload.get("msg") or payload.get("message") or "接口返回错误"
             if code == 1100 or "验证失败" in str(message):
-                raise QXBoxAPIError(f"专属礼包领取失败：{message}（账号凭据可能已失效，请重新获取）")
+                raise QXBoxAuthError(
+                    f"专属礼包领取失败：{message}（账号凭据可能已失效，请重新获取）"
+                )
             raise QXBoxAPIError(f"专属礼包领取失败：{message}（code={code}）")
 
         content = payload.get("content")
@@ -296,8 +336,12 @@ class QXBox:
 
     def get_sign_data(self) -> dict:
         payload = self._h5_get("GetUserSignData", {}, "查询签到状态")
-        if payload.get("Code") != 0:
-            raise QXBoxAPIError(f"查询签到状态失败：{self._h5_error_text(payload, '查询失败')}")
+        code = payload.get("Code", payload.get("code"))
+        if code != 0:
+            message = f"查询签到状态失败：{self._h5_error_text(payload, '查询失败')}"
+            if code == -9:
+                raise QXBoxAuthError(message)
+            raise QXBoxAPIError(message)
         obj = payload.get("Obj")
         if not isinstance(obj, dict):
             raise QXBoxAPIError("签到状态返回格式异常")
@@ -305,7 +349,7 @@ class QXBox:
 
     def _claim_sign_award(self, award_type: int, label: str) -> str:
         payload = self._h5_get("H5SignAward", {"type": award_type}, f"领取{label}")
-        code = payload.get("Code")
+        code = payload.get("Code", payload.get("code"))
         if code == 1:
             reward = "50虎符" if award_type == 1 else "100虎符"
             return f"🎁 {label}：领取成功（{reward}）"
@@ -313,7 +357,10 @@ class QXBox:
             return f"🎁 {label}：已领取，跳过"
         if code == -300:
             return f"🎁 {label}：签到天数不够，跳过"
-        raise QXBoxAPIError(f"{label}领取失败：{self._h5_error_text(payload, '领取失败')}")
+        message = f"{label}领取失败：{self._h5_error_text(payload, '领取失败')}"
+        if code == -9:
+            raise QXBoxAuthError(message)
+        raise QXBoxAPIError(message)
 
     def _claim_cumulative_awards(
         self, model: dict, count: int, month_days: int
@@ -341,7 +388,7 @@ class QXBox:
             lines.append("✅ 每日签到：今日已签到，跳过")
         else:
             payload = self._h5_get("H5UserSign", {}, "提交每日签到")
-            code = payload.get("Code")
+            code = payload.get("Code", payload.get("code"))
             if code == 1:
                 lines.append("✅ 每日签到：签到成功")
                 data = self.get_sign_data()
@@ -353,9 +400,10 @@ class QXBox:
             elif code == -99:
                 lines.append("✅ 每日签到：今日已签到（重复提交）")
             else:
-                raise QXBoxAPIError(
-                    f"每日签到失败：{self._h5_error_text(payload, '提交签到失败')}"
-                )
+                message = f"每日签到失败：{self._h5_error_text(payload, '提交签到失败')}"
+                if code == -9:
+                    raise QXBoxAuthError(message)
+                raise QXBoxAPIError(message)
 
         lines.extend(self._claim_cumulative_awards(model, count, month_days))
         lottery_chances = data.get("KC")
@@ -364,12 +412,13 @@ class QXBox:
         return lines
 
     def do_checkin(self) -> tuple[str, list[str]]:
-        """Run both daily tasks; one failing task does not block the other."""
+        """Run both daily tasks, refreshing ST lazily only when needed."""
 
         lines: list[str] = []
         errors: list[str] = []
+        can_login = bool(self.account.get("account") and self.account.get("password"))
 
-        if self.account.get("account") and self.account.get("password"):
+        if can_login and not self.has_session():
             try:
                 self.refresh_login()
                 lines.append("🔄 自动登录：已获取最新登录态")
@@ -384,18 +433,118 @@ class QXBox:
         ):
             try:
                 result = task()
-                if isinstance(result, list):
-                    lines.extend(result)
+            except QXBoxAuthError as exc:
+                if can_login and not self.session_refreshed:
+                    try:
+                        self.refresh_login()
+                    except (ConfigError, QXBoxAPIError, KeyError, TypeError, ValueError) as login_exc:
+                        message = f"自动登录：{login_exc}"
+                        errors.append(message)
+                        lines.append(f"❌ {message}")
+                        break
+                    lines.append("🔄 自动登录：检测到 ST 失效，已重新登录")
+                    try:
+                        result = task()
+                    except (QXBoxAPIError, KeyError, TypeError, ValueError) as retry_exc:
+                        errors.append(f"{label}：{retry_exc}")
+                        lines.append(f"❌ {label}：{retry_exc}")
+                        continue
+                    except Exception as retry_exc:
+                        errors.append(f"{label}：未知错误 {type(retry_exc).__name__}")
+                        lines.append(f"❌ {label}：未知错误 {type(retry_exc).__name__}")
+                        continue
                 else:
-                    lines.append(result)
+                    errors.append(f"{label}：{exc}")
+                    lines.append(f"❌ {label}：{exc}")
+                    continue
             except (QXBoxAPIError, KeyError, TypeError, ValueError) as exc:
                 errors.append(f"{label}：{exc}")
                 lines.append(f"❌ {label}：{exc}")
+                continue
             except Exception as exc:  # Keep the other daily task running.
                 errors.append(f"{label}：未知错误 {type(exc).__name__}")
                 lines.append(f"❌ {label}：未知错误 {type(exc).__name__}")
+                continue
+
+            if isinstance(result, list):
+                lines.extend(result)
+            else:
+                lines.append(result)
 
         return "\n".join(lines), errors
+
+
+def update_github_secret(
+    secret_value: str,
+    token: str,
+    repo: str,
+    api_url: str = GITHUB_API_URL,
+    session: requests.Session | None = None,
+) -> None:
+    """Encrypt and overwrite the QXBOX_ACCOUNT repository secret."""
+
+    if not token or not repo:
+        raise SecretUpdateError("缺少 GitHub PAT 或仓库信息")
+
+    client = session or requests.Session()
+    if session is None:
+        client.headers.update(
+            {
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            }
+        )
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    base_url = api_url.rstrip("/")
+    key_url = f"{base_url}/repos/{repo}/actions/secrets/public-key"
+
+    try:
+        response = client.get(key_url, headers=headers, timeout=20)
+        response.raise_for_status()
+        key_data = response.json()
+        key_id = key_data["key_id"]
+        public_key_b64 = key_data["key"]
+    except (requests.RequestException, KeyError, TypeError, ValueError) as exc:
+        raise SecretUpdateError("获取仓库公钥失败") from exc
+
+    try:
+        from nacl.public import PublicKey, SealedBox
+
+        sealed_box = SealedBox(PublicKey(base64.b64decode(public_key_b64)))
+        encrypted_value = base64.b64encode(
+            sealed_box.encrypt(secret_value.encode("utf-8"))
+        ).decode("ascii")
+    except Exception as exc:
+        raise SecretUpdateError("加密 Secret 失败") from exc
+
+    put_url = f"{base_url}/repos/{repo}/actions/secrets/{GITHUB_SECRET_NAME}"
+    payload = {"encrypted_value": encrypted_value, "key_id": key_id}
+    try:
+        response = client.put(put_url, headers=headers, json=payload, timeout=20)
+        response.raise_for_status()
+    except requests.RequestException as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        raise SecretUpdateError(f"更新 Secret 失败（HTTP {status or 'unknown'}）") from exc
+
+
+def write_back_secret(secret_value: str) -> str | None:
+    """Update the Actions secret when a PAT and repository are available."""
+
+    token = (os.getenv("QXBOX_PAT") or "").strip()
+    repo = (os.getenv("GITHUB_REPOSITORY") or "").strip()
+    if not token:
+        return "未配置 QXBOX_PAT，未写回 Secret"
+    if not repo:
+        return "缺少 GITHUB_REPOSITORY，未写回 Secret"
+    try:
+        update_github_secret(secret_value, token, repo)
+    except SecretUpdateError as exc:
+        return f"写回 Secret 失败：{exc}"
+    return None
 
 
 def main(
@@ -418,13 +567,19 @@ def main(
     print(f"✅ 检测到共 {len(entries)} 个群雄盒子账号\n")
     results: list[str] = []
     failures = 0
+    secret_entries = list(entries)
+    refreshed_any = False
 
     for index, entry in enumerate(entries, start=1):
         heading = f"🙍🏻‍♂️ 第 {index} 个账号"
         try:
             account = parse_account(entry, index)
             heading = f"🙍🏻‍♂️ 第 {index} 个账号（{account['user']}）"
-            output, errors = factory(account).do_checkin()
+            client = factory(account)
+            output, errors = client.do_checkin()
+            if getattr(client, "session_refreshed", False):
+                refreshed_any = True
+                secret_entries[index - 1] = format_account_entry(account)
             if errors:
                 failures += 1
             results.append(f"{heading}\n{output}")
@@ -434,6 +589,11 @@ def main(
         except Exception as exc:  # Keep later accounts running on unexpected errors.
             failures += 1
             results.append(f"{heading}\n❌ 未知错误：{type(exc).__name__}")
+
+    if refreshed_any:
+        warning = write_back_secret("\n".join(secret_entries))
+        if warning:
+            print(f"⚠️ {warning}")
 
     summary = "\n\n".join(results)
     send("群雄盒子自动签到", summary)
