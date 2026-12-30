@@ -1,6 +1,8 @@
+import base64
 import contextlib
 import io
 import json
+import os
 import pathlib
 import sys
 import unittest
@@ -194,7 +196,7 @@ class GiftTests(unittest.TestCase):
     def test_claim_gift_auth_failure_does_not_leak_secret(self):
         payload = {"code": 1100, "msg": "验证失败", "content": None}
         session = FakeSession([FakeResponse(payload)])
-        with self.assertRaises(qx.QXBoxAPIError) as ctx:
+        with self.assertRaises(qx.QXBoxAuthError) as ctx:
             qx.QXBox(ACCOUNT, session=session).claim_daily_gift()
         message = str(ctx.exception)
         self.assertIn("验证失败", message)
@@ -294,7 +296,7 @@ class SignTests(unittest.TestCase):
 
     def test_sign_auth_failure_does_not_leak_secret(self):
         session = FakeSession([FakeResponse({"Code": -9, "Msg": "身份验证失败"})])
-        with self.assertRaises(qx.QXBoxAPIError) as ctx:
+        with self.assertRaises(qx.QXBoxAuthError) as ctx:
             qx.QXBox(ACCOUNT, session=session).sign_in()
         message = str(ctx.exception)
         self.assertIn("身份验证失败", message)
@@ -340,6 +342,19 @@ def login_payload(uid=12345, st="newst", user_name="newuname"):
             "unicodebase64username": user_name,
         },
     }
+
+
+FULL_LOGIN_ACCOUNT = {**ACCOUNT, "account": "testuser", "password": "secret-key"}
+
+
+def signed_sign_payload():
+    return sign_payload(
+        today=30,
+        count=30,
+        signed_days=range(1, 31),
+        l14=1,
+        l28=1,
+    )
 
 
 class AutoLoginTests(unittest.TestCase):
@@ -413,6 +428,178 @@ class AutoLoginTests(unittest.TestCase):
         self.assertIn("自动登录", errors[0])
         self.assertEqual(len(session.calls), 1)
         self.assertNotIn("secret-key", output)
+
+    def test_do_checkin_reuses_valid_st_without_login(self):
+        session = FakeSession(
+            [FakeResponse(gift_payload()), FakeResponse(signed_sign_payload())]
+        )
+        account = dict(FULL_LOGIN_ACCOUNT)
+        client = qx.QXBox(account, session=session)
+        output, errors = client.do_checkin()
+        self.assertEqual(errors, [])
+        self.assertNotIn("自动登录", output)
+        self.assertEqual(
+            [url for url, _ in session.calls],
+            [qx.API_URL, qx.H5_SIGN_BASE_URL + "GetUserSignData"],
+        )
+        self.assertFalse(client.session_refreshed)
+        self.assertEqual(account["st"], ACCOUNT["st"])
+
+    def test_do_checkin_refreshes_on_gift_auth_failure_and_retries(self):
+        session = FakeSession(
+            [
+                FakeResponse({"code": 1100, "msg": "验证失败", "content": None}),
+                FakeResponse(login_payload()),
+                FakeResponse(gift_payload()),
+                FakeResponse(signed_sign_payload()),
+            ]
+        )
+        account = dict(FULL_LOGIN_ACCOUNT)
+        client = qx.QXBox(account, session=session)
+        output, errors = client.do_checkin()
+        self.assertEqual(errors, [])
+        self.assertIn("检测到 ST 失效，已重新登录", output)
+        self.assertTrue(client.session_refreshed)
+        self.assertEqual(session.calls[0][0], qx.API_URL)
+        self.assertEqual(session.calls[1][0], qx.AUTO_LOGIN_URL)
+        self.assertEqual(session.calls[2][0], qx.API_URL)
+        self.assertEqual(session.calls[2][1]["ST"], "newst")
+        self.assertEqual(session.calls[2][1]["uid"], "12345")
+        self.assertEqual(session.calls[2][1]["userName"], "newuname")
+        self.assertEqual(session.calls[3][1]["st"], "newst")
+        self.assertEqual(account["st"], "newst")
+
+    def test_do_checkin_refreshes_on_sign_auth_failure_without_repeating_gift(self):
+        session = FakeSession(
+            [
+                FakeResponse(gift_payload()),
+                FakeResponse({"Code": -9, "Msg": "身份验证失败"}),
+                FakeResponse(login_payload()),
+                FakeResponse(signed_sign_payload()),
+            ]
+        )
+        client = qx.QXBox(dict(FULL_LOGIN_ACCOUNT), session=session)
+        output, errors = client.do_checkin()
+        self.assertEqual(errors, [])
+        self.assertIn("检测到 ST 失效，已重新登录", output)
+        self.assertEqual(session.calls[1][0], qx.H5_SIGN_BASE_URL + "GetUserSignData")
+        self.assertEqual(session.calls[2][0], qx.AUTO_LOGIN_URL)
+        self.assertEqual(session.calls[3][0], qx.H5_SIGN_BASE_URL + "GetUserSignData")
+        self.assertEqual(session.calls[3][1]["st"], "newst")
+        gift_calls = [call for call in session.calls if call[0] == qx.API_URL]
+        self.assertEqual(len(gift_calls), 1)
+
+    def test_do_checkin_non_auth_failure_does_not_refresh(self):
+        session = FakeSession(
+            [FakeResponse(gift_payload(5, "系统繁忙")), FakeResponse(signed_sign_payload())]
+        )
+        client = qx.QXBox(dict(FULL_LOGIN_ACCOUNT), session=session)
+        output, errors = client.do_checkin()
+        self.assertEqual(len(errors), 1)
+        self.assertIn("专属礼包", errors[0])
+        self.assertFalse(client.session_refreshed)
+        self.assertNotIn(qx.AUTO_LOGIN_URL, [url for url, _ in session.calls])
+        self.assertIn("今日已签到", output)
+
+    def test_do_checkin_retry_auth_failure_refreshes_only_once(self):
+        session = FakeSession(
+            [
+                FakeResponse({"code": 1100, "msg": "验证失败", "content": None}),
+                FakeResponse(login_payload()),
+                FakeResponse({"code": 1100, "msg": "验证失败", "content": None}),
+                FakeResponse(signed_sign_payload()),
+            ]
+        )
+        client = qx.QXBox(dict(FULL_LOGIN_ACCOUNT), session=session)
+        output, errors = client.do_checkin()
+        self.assertEqual(len(errors), 1)
+        self.assertIn("专属礼包", errors[0])
+        login_calls = [call for call in session.calls if call[0] == qx.AUTO_LOGIN_URL]
+        self.assertEqual(len(login_calls), 1)
+        self.assertIn("今日已签到", output)
+
+    def test_do_checkin_lazy_autologin_failure_skips_remaining_tasks(self):
+        session = FakeSession(
+            [
+                FakeResponse({"code": 1100, "msg": "验证失败", "content": None}),
+                FakeResponse({"code": 2147483653, "message": "账号或密码错误"}),
+            ]
+        )
+        account = dict(FULL_LOGIN_ACCOUNT)
+        output, errors = qx.QXBox(account, session=session).do_checkin()
+        self.assertEqual(len(errors), 1)
+        self.assertIn("自动登录", errors[0])
+        self.assertEqual(len(session.calls), 2)
+        self.assertNotIn("secret-key", output)
+        self.assertNotIn(ACCOUNT["st"], output)
+        self.assertEqual(account["st"], ACCOUNT["st"])
+
+
+class SecretSyncTests(unittest.TestCase):
+    def test_format_account_entry_roundtrip(self):
+        account = {
+            "account": "testuser",
+            "password": "secret-key",
+            "user": "测试账号",
+            "srv_id": "12345",
+            "uid": "12345",
+            "user_name": "newuname",
+            "st": "newst",
+        }
+        entry = qx.format_account_entry(account)
+        self.assertEqual(
+            entry,
+            "account=testuser; password=secret-key; user=测试账号; srv_id=12345; "
+            "uid=12345; userName=newuname; st=newst;",
+        )
+        parsed = qx.parse_account(entry, 1)
+        for key, value in account.items():
+            self.assertEqual(parsed[key], value)
+
+    def test_update_github_secret_encrypts_value(self):
+        from nacl.public import PrivateKey, SealedBox
+
+        private_key = PrivateKey.generate()
+
+        class GitHubSession:
+            def __init__(self):
+                self.calls = []
+                self.decrypted = None
+
+            def get(self, url, headers=None, timeout=None):
+                self.calls.append(("GET", url, headers))
+                public_key = base64.b64encode(bytes(private_key.public_key)).decode()
+                return FakeResponse({"key_id": "key-id", "key": public_key})
+
+            def put(self, url, headers=None, json=None, timeout=None):
+                self.calls.append(("PUT", url, headers, json))
+                sealed = SealedBox(private_key)
+                self.decrypted = sealed.decrypt(
+                    base64.b64decode(json["encrypted_value"])
+                ).decode("utf-8")
+                return FakeResponse({})
+
+        session = GitHubSession()
+        qx.update_github_secret(
+            "secret-value",
+            "dummy-token",
+            "owner/repo",
+            api_url="https://api.example.test",
+            session=session,
+        )
+        self.assertEqual(session.decrypted, "secret-value")
+        self.assertEqual(session.calls[0][0], "GET")
+        self.assertEqual(
+            session.calls[0][1],
+            "https://api.example.test/repos/owner/repo/actions/secrets/public-key",
+        )
+        self.assertEqual(session.calls[0][2]["Authorization"], "Bearer dummy-token")
+        self.assertEqual(session.calls[1][0], "PUT")
+        self.assertEqual(
+            session.calls[1][1],
+            "https://api.example.test/repos/owner/repo/actions/secrets/QXBOX_ACCOUNT",
+        )
+        self.assertEqual(session.calls[1][3]["key_id"], "key-id")
 
 
 class RetryTests(unittest.TestCase):
@@ -542,6 +729,134 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertNotIn(secret, output)
         self.assertIn("自动登录", output)
+
+    def test_main_writes_back_secret_after_lazy_refresh(self):
+        entry = (
+            "account=testuser; password=secret-key; user=测试账号; srv_id=30010; "
+            "uid=96812221; userName=OldName; st=oldst;"
+        )
+        session = FakeSession(
+            [
+                FakeResponse({"code": 1100, "msg": "验证失败", "content": None}),
+                FakeResponse(login_payload()),
+                FakeResponse(gift_payload()),
+                FakeResponse(signed_sign_payload()),
+            ]
+        )
+        buffer = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {"QXBOX_PAT": "dummy-token", "GITHUB_REPOSITORY": "owner/repo"},
+            clear=False,
+        ), mock.patch.object(qx, "update_github_secret") as updater:
+            with contextlib.redirect_stdout(buffer):
+                code = qx.main(
+                    entry,
+                    qxbox_factory=lambda acc: qx.QXBox(acc, session=session),
+                )
+        output = buffer.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn("成功 1，失败 0", output)
+        updater.assert_called_once()
+        secret_value, token, repo = updater.call_args[0]
+        self.assertEqual(token, "dummy-token")
+        self.assertEqual(repo, "owner/repo")
+        self.assertIn("account=testuser;", secret_value)
+        self.assertIn("password=secret-key;", secret_value)
+        self.assertIn("uid=12345;", secret_value)
+        self.assertIn("userName=newuname;", secret_value)
+        self.assertIn("st=newst;", secret_value)
+        self.assertNotIn("st=oldst", secret_value)
+
+    def test_main_does_not_write_back_secret_without_refresh(self):
+        entry = (
+            "account=testuser; password=secret-key; user=测试账号; srv_id=30010; "
+            "uid=96812221; userName=OldName; st=oldst;"
+        )
+        session = FakeSession(
+            [FakeResponse(gift_payload()), FakeResponse(signed_sign_payload())]
+        )
+        buffer = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {"QXBOX_PAT": "dummy-token", "GITHUB_REPOSITORY": "owner/repo"},
+            clear=False,
+        ), mock.patch.object(qx, "update_github_secret") as updater:
+            with contextlib.redirect_stdout(buffer):
+                code = qx.main(
+                    entry,
+                    qxbox_factory=lambda acc: qx.QXBox(acc, session=session),
+                )
+        self.assertEqual(code, 0)
+        updater.assert_not_called()
+
+    def test_main_writeback_failure_is_warning_and_no_secret_leak(self):
+        entry = (
+            "account=testuser; password=secret-key; user=测试账号; srv_id=30010; "
+            "uid=96812221; userName=OldName; st=oldst;"
+        )
+        session = FakeSession(
+            [
+                FakeResponse({"code": 1100, "msg": "验证失败", "content": None}),
+                FakeResponse(login_payload()),
+                FakeResponse(gift_payload()),
+                FakeResponse(signed_sign_payload()),
+            ]
+        )
+        buffer = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {"QXBOX_PAT": "dummy-token", "GITHUB_REPOSITORY": "owner/repo"},
+            clear=False,
+        ), mock.patch.object(
+            qx,
+            "update_github_secret",
+            side_effect=qx.SecretUpdateError("更新 Secret 失败（HTTP 403）"),
+        ):
+            with contextlib.redirect_stdout(buffer):
+                code = qx.main(
+                    entry,
+                    qxbox_factory=lambda acc: qx.QXBox(acc, session=session),
+                )
+        output = buffer.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn("写回 Secret 失败", output)
+        self.assertNotIn("secret-key", output)
+        self.assertNotIn("oldst", output)
+        self.assertNotIn("newst", output)
+
+    def test_main_preserves_other_accounts_in_secret(self):
+        entries = (
+            "account=testuser; password=secret-key; user=甲;\n"
+            "user=乙; uid=2; userName=b; st=s2;"
+        )
+
+        class StubClient:
+            def __init__(self, account):
+                self.account = account
+                self.session_refreshed = False
+
+            def do_checkin(self):
+                if self.account.get("account"):
+                    self.account["uid"] = "12345"
+                    self.account["user_name"] = "newuname"
+                    self.account["st"] = "newst"
+                    self.session_refreshed = True
+                return "ok", []
+
+        buffer = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {"QXBOX_PAT": "dummy-token", "GITHUB_REPOSITORY": "owner/repo"},
+            clear=False,
+        ), mock.patch.object(qx, "update_github_secret") as updater:
+            with contextlib.redirect_stdout(buffer):
+                code = qx.main(entries, qxbox_factory=StubClient)
+        self.assertEqual(code, 0)
+        saved_entries = updater.call_args[0][0].splitlines()
+        self.assertEqual(len(saved_entries), 2)
+        self.assertIn("st=newst;", saved_entries[0])
+        self.assertEqual(saved_entries[1], "user=乙; uid=2; userName=b; st=s2;")
 
 
 if __name__ == "__main__":
