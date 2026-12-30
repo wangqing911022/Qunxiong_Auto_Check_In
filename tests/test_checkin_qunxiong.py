@@ -149,6 +149,27 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(qx.ConfigError):
             qx.parse_account("uid=1; broken; st=x; userName=y", 1)
 
+    def test_parse_account_login_credentials_without_token(self):
+        account = qx.parse_account("account=testuser; password=abc123;", 1)
+        self.assertEqual(account["account"], "testuser")
+        self.assertEqual(account["password"], "abc123")
+        self.assertEqual(account["srv_id"], qx.DEFAULT_SRV_ID)
+        self.assertEqual(account["user"], "账号1")
+        self.assertNotIn("uid", account)
+
+    def test_parse_account_login_aliases(self):
+        account = qx.parse_account(
+            "accountKey=testuser; passWordKey=abc123; srv_id=12345;", 1
+        )
+        self.assertEqual(account["account"], "testuser")
+        self.assertEqual(account["password"], "abc123")
+        self.assertEqual(account["srv_id"], "12345")
+
+    def test_parse_account_login_requires_both(self):
+        with self.assertRaises(qx.ConfigError) as ctx:
+            qx.parse_account("account=testuser;", 1)
+        self.assertIn("account 与 password", str(ctx.exception))
+
 
 class GiftTests(unittest.TestCase):
     def test_claim_gift_success(self):
@@ -301,6 +322,99 @@ class SignTests(unittest.TestCase):
         self.assertIn("系统繁忙", str(ctx.exception))
 
 
+LOGIN_ACCOUNT = {
+    "account": "testuser",
+    "password": "secret-key",
+    "srv_id": "30010",
+    "user": "测试账号",
+}
+
+
+def login_payload(uid=12345, st="newst", user_name="newuname"):
+    return {
+        "code": 0,
+        "ALToken": "ignored-token",
+        "data": {
+            "userid": uid,
+            "base64st": st,
+            "unicodebase64username": user_name,
+        },
+    }
+
+
+class AutoLoginTests(unittest.TestCase):
+    def test_refresh_login_updates_account_and_sends_expected_params(self):
+        session = FakeSession([FakeResponse(login_payload())])
+        account = dict(LOGIN_ACCOUNT)
+        client = qx.QXBox(account, session=session)
+        client.refresh_login()
+        url, params = session.calls[0]
+        self.assertEqual(url, qx.AUTO_LOGIN_URL)
+        self.assertEqual(params["UserName"], "testuser")
+        self.assertEqual(params["PassWord"], "secret-key")
+        self.assertEqual(params["LoginMode"], "1")
+        self.assertEqual(params["platformType"], "3")
+        self.assertEqual(account["uid"], "12345")
+        self.assertEqual(account["user_name"], "newuname")
+        self.assertEqual(account["st"], "newst")
+
+    def test_refresh_login_error_does_not_leak_credentials(self):
+        session = FakeSession(
+            [FakeResponse({"code": 2147483653, "message": "账号或密码错误"})]
+        )
+        with self.assertRaises(qx.QXBoxAPIError) as ctx:
+            qx.QXBox(dict(LOGIN_ACCOUNT), session=session).refresh_login()
+        message = str(ctx.exception)
+        self.assertIn("账号或密码错误", message)
+        self.assertNotIn("secret-key", message)
+        self.assertNotIn("testuser", message)
+
+    def test_refresh_login_incomplete_response(self):
+        session = FakeSession([FakeResponse({"code": 0, "data": {"userid": 1}})])
+        with self.assertRaises(qx.QXBoxAPIError) as ctx:
+            qx.QXBox(dict(LOGIN_ACCOUNT), session=session).refresh_login()
+        self.assertIn("缺少必要字段", str(ctx.exception))
+
+    def test_do_checkin_refreshes_login_before_tasks(self):
+        session = FakeSession(
+            [
+                FakeResponse(login_payload()),
+                FakeResponse(gift_payload()),
+                FakeResponse(
+                    sign_payload(
+                        today=30,
+                        count=30,
+                        signed_days=range(1, 31),
+                        l14=1,
+                        l28=1,
+                    )
+                ),
+            ]
+        )
+        account = dict(LOGIN_ACCOUNT)
+        output, errors = qx.QXBox(account, session=session).do_checkin()
+        self.assertEqual(errors, [])
+        self.assertIn("自动登录：已获取最新登录态", output)
+        self.assertIn("领取成功", output)
+        self.assertEqual(session.calls[0][0], qx.AUTO_LOGIN_URL)
+        gift_call = session.calls[1]
+        self.assertEqual(gift_call[0], qx.API_URL)
+        self.assertEqual(gift_call[1]["uid"], "12345")
+        self.assertEqual(gift_call[1]["userName"], "newuname")
+        self.assertEqual(gift_call[1]["ST"], "newst")
+        self.assertEqual(session.calls[2][1]["st"], "newst")
+
+    def test_do_checkin_autologin_failure_skips_tasks(self):
+        session = FakeSession(
+            [FakeResponse({"code": 2147483653, "message": "账号或密码错误"})]
+        )
+        output, errors = qx.QXBox(dict(LOGIN_ACCOUNT), session=session).do_checkin()
+        self.assertEqual(len(errors), 1)
+        self.assertIn("自动登录", errors[0])
+        self.assertEqual(len(session.calls), 1)
+        self.assertNotIn("secret-key", output)
+
+
 class RetryTests(unittest.TestCase):
     @mock.patch("checkIn_Qunxiong.time.sleep", return_value=None)
     def test_retry_timeout_then_success(self, _sleep):
@@ -411,6 +525,23 @@ class FlowTests(unittest.TestCase):
         self.assertNotIn(secret, output)
         self.assertIn("失败 1", output)
         self.assertEqual(account["st"], secret)
+
+
+    def test_main_auto_login_failure_has_no_password(self):
+        secret = "LOGIN_SECRET_KEY"
+        session = FakeSession(
+            [FakeResponse({"code": 2147483653, "message": "账号或密码错误"})]
+        )
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = qx.main(
+                "account=testuser; password=" + secret + ";",
+                qxbox_factory=lambda acc: qx.QXBox(acc, session=session),
+            )
+        output = buffer.getvalue()
+        self.assertEqual(code, 1)
+        self.assertNotIn(secret, output)
+        self.assertIn("自动登录", output)
 
 
 if __name__ == "__main__":
